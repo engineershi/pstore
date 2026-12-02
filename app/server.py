@@ -581,7 +581,8 @@ FUNCTION_PATHS = {
     "content": ("/admin/cms", "/admin/ebooks", "/admin/refresh",
                 "/api/cms", "/api/suggest", "/api/refresh", "/api/settings",
                 "/api/paapi/", "/api/ai/"),
-    "marketing": ("/admin/funnel", "/admin/marketing", "/admin/variants",
+    "marketing": ("/admin/funnel", "/admin/marketing", "/admin/reports",
+                  "/admin/variants", "/api/reports",
                   "/admin/segments", "/admin/pricedrop", "/admin/template",
                   "/admin/weeklydigest", "/api/weeklydigest", "/api/weeklydigest/run",
                   "/api/weeklydigest/unprune", "/api/weeklydigest/autoprune",
@@ -607,7 +608,8 @@ NAV_FN = {
     "social": "social", "variants": "marketing", "segments": "marketing",
     "socialengines": "social",
     "telegram": "telegram", "variants": "marketing", "segments": "marketing",
-    "pricedrop": "marketing", "template": "marketing", "keys": "keys", "apikeys": "keys",
+    "pricedrop": "marketing", "template": "marketing", "reports": "marketing",
+    "keys": "keys", "apikeys": "keys",
     "weeklydigest": "marketing",
     "analytics": "analytics", "backup": "analytics", "manual": "analytics",
     "system": "system",
@@ -1894,9 +1896,159 @@ def _report_settings():
                   or _get_setting("report_price", "") or "$49").strip(),
         "checkout_url": (os.environ.get("PSTORE_REPORT_CHECKOUT")
                          or _get_setting("report_checkout_url", "") or "").strip(),
+        "alert_email": (os.environ.get("PSTORE_REPORT_ALERT")
+                        or _get_setting("report_alert_email", "")
+                        or os.environ.get("PSTORE_ADMIN_EMAIL", "")
+                        or seo.CONTACT_EMAIL).strip(),
         "env_locked": bool(os.environ.get("PSTORE_REPORT_CHECKOUT")
-                           or os.environ.get("PSTORE_REPORT_PRICE")),
+                           or os.environ.get("PSTORE_REPORT_PRICE")
+                           or os.environ.get("PSTORE_REPORT_ALERT")),
     }
+
+
+_REPORT_STATUSES = ("new", "paid", "delivered", "refunded", "spam")
+
+
+def _report_alert_email():
+    """Where a hot report lead goes. Env wins so the owner can point it at a
+    phone/pager without touching the console; then the saved setting; then the
+    admin login address; finally the public contact inbox (never empty)."""
+    return (os.environ.get("PSTORE_REPORT_ALERT")
+            or _get_setting("report_alert_email", "")
+            or os.environ.get("PSTORE_ADMIN_EMAIL", "")
+            or seo.CONTACT_EMAIL).strip()
+
+
+def _report_checkout_with_order(url, order_id, email=""):
+    """Attach the order id and buyer email to a payment link.
+
+    Stripe Payment Links accept `client_reference_id` and `prefilled_email` as
+    query params, so the charge can be reconciled to the stored report order
+    without a webhook. Unknown params are harmless on any other rail.
+    """
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        q.append(("client_reference_id", "report-%d" % int(order_id)))
+        if email:
+            q.append(("prefilled_email", email))
+        return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(q)))
+    except (TypeError, ValueError):
+        return url
+
+
+def _record_report_order(email, niche, decision="", notes="", price="",
+                         source="report-order", ip="", user_agent="",
+                         ref="", utm_source=""):
+    """Persist a report request and make the buyer a subscriber in one write.
+
+    The order table is the source of truth for fulfilment (it survives even when
+    SMTP is down); the subscriber row means the same person enters the normal
+    nurture sequence instead of being a dead end. `ref`/`utm_source` ride along
+    so a cross-promo (e.g. `?ref=psolution`) is attributable in the queue.
+    """
+    with _lock:
+        conn = _db()
+        cur = conn.execute(
+            "INSERT INTO report_orders (email, niche, decision, notes, price, "
+            "status, source, ip, user_agent) VALUES (?,?,?,?,?,'new',?,?,?)",
+            (email, niche, decision, notes, price, source, ip, user_agent))
+        oid = cur.lastrowid
+        row = conn.execute("SELECT id FROM subscribers WHERE email=?",
+                           (email,)).fetchone()
+        if row:
+            sid = row["id"]
+            conn.execute("UPDATE subscribers SET confirmed=1, source=?, keyword=? "
+                         "WHERE id=?", (source, niche, sid))
+            if ref or utm_source:
+                conn.execute(
+                    "UPDATE subscribers SET utm_source=?, utm_content=? WHERE id=? "
+                    "AND (utm_source IS NULL OR utm_source='')",
+                    (utm_source or ref, ref, sid))
+        else:
+            sid = conn.execute(
+                "INSERT INTO subscribers (email, source, keyword, confirmed, "
+                "utm_source, utm_content) VALUES (?,?,?,1,?,?)",
+                (email, source, niche, utm_source or ref, ref)).lastrowid
+        if niche:
+            conn.execute("INSERT OR IGNORE INTO sub_interests "
+                         "(subscriber_id, keyword) VALUES (?,?)", (sid, niche))
+        conn.commit()
+        conn.close()
+    return {"id": oid, "subscriber_id": sid, "email": email, "niche": niche,
+            "decision": decision, "notes": notes, "price": price,
+            "status": "new", "source": source, "ref": ref}
+
+
+def _notify_report_lead(order, checkout=""):
+    """Email the owner immediately and acknowledge the buyer.
+
+    Best-effort by design: `mailer.send` no-ops when SMTP is unconfigured, so the
+    lead still lands in `/admin/reports` — the alert never depends on a mail
+    server being up. The owner mail sets reply-to to the buyer so hitting
+    Reply answers the customer, not ourselves.
+    """
+    niche = order.get("niche") or "the niche"
+    price = order.get("price") or "$49"
+    owner = _report_alert_email()
+    lines = [
+        "New Niche Validation Report request (#%s)." % order.get("id"),
+        "",
+        "Niche:     %s" % niche,
+        "Email:     %s" % (order.get("email") or ""),
+        "Decision:  %s" % (order.get("decision") or "not stated"),
+        "Notes:     %s" % (order.get("notes") or "-"),
+        "Price:     %s" % price,
+        "",
+        ("Checkout:  %s" % checkout) if checkout else
+        "Checkout:  NOT CONFIGURED - reply with a payment link to close this.",
+        "",
+        "Fulfil + track: %s/admin/reports" % (seo.BASE_URL or ""),
+    ]
+    owner_subject = "Report lead #%s: %s" % (order.get("id"), niche)
+    owner_body = "\n".join(lines)
+    mailer.send(owner_subject, owner_body, owner,
+                reply_to=(order.get("email") or ""))
+    if checkout:
+        buyer_body = (
+            "Thanks - I've got your request to validate %s.\n\n"
+            "Finish by paying here: %s\n\n"
+            "The payment link is tied to your order (#%s), so you do not need to "
+            "send your niche again. You'll get the PDF within 48 hours of "
+            "payment. If anything is unclear, just reply to this email.\n\n"
+            "- pstore" % (niche, checkout, order.get("id")))
+    else:
+        buyer_body = (
+            "Thanks - I've got your request to validate %s.\n\n"
+            "I'll reply shortly with a secure payment link for the %s report. "
+            "Reply to this email if you'd like to add detail or change the "
+            "niche before I start.\n\n"
+            "In the meantime, here is a real sample so you can see the format: "
+            "%s/report/sample.pdf\n\n- pstore"
+            % (niche, price, (seo.BASE_URL or "").rstrip("/")))
+    mailer.send("Got it - your %s report request" % niche, buyer_body,
+                order.get("email") or "")
+    return {"owner": owner}
+
+
+def _notify_report_interest(email, niche):
+    """Owner-only alert for the lighter /report newsletter form.
+
+    That form only asks for a niche optionally, so it is a warm lead rather
+    than an order — we do not send the buyer an order acknowledgement, but the
+    owner should still see it before it disappears into the subscriber table.
+    """
+    if not (email and niche):
+        return
+    body = ("Warm lead: someone on /report gave a niche to validate.\n\n"
+            "Niche: %s\nEmail: %s\n\n"
+            "They asked for new validated niches by email; reply to offer the "
+            "report.\n%s/admin/reports\n"
+            % (niche, email, (seo.BASE_URL or "").rstrip("/")))
+    mailer.send("Report lead (opt-in): %s" % niche, body, _report_alert_email(),
+                reply_to=email)
 
 
 def _sync_paid_flag():
@@ -5253,6 +5405,22 @@ def _ensure_db_schema(conn):
         created_at TEXT DEFAULT (datetime('now')),
         UNIQUE(month, channel, slug, campaign)
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS report_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL,
+        niche TEXT NOT NULL,
+        decision TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        price TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'new',
+        source TEXT DEFAULT '',
+        ip TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_report_orders_status "
+                 "ON report_orders (status, created_at)")
     cms_mod.ensure_tables(conn)
     conn.execute(linkauthority.SCHEMA)
     conn.execute(linkauthority.SCHEMA_INDEX)
@@ -6949,6 +7117,7 @@ for (const id of ["me-name","me-pw","me-pw2"])
             ("Market",
              [("/admin/funnel", "⚙️ Funnel", "funnel", True),
               ("/admin/marketing", "📊 ROI", "marketing"),
+              ("/admin/reports", "📄 Report orders", "reports"),
               ("/admin/emails", "📨 Email Studio", "emails"),
               ("/admin/social", "📣 Social", "social"),
               ("/admin/socialengines", "🔌 Social engines", "socialengines"),
@@ -7033,6 +7202,7 @@ for (const id of ["me-name","me-pw","me-pw2"])
         market_section = section("🚀 Market — channels & conversion", [
             ("/admin/funnel", "⚙️ Real sales funnel", "data-backed stages"),
             ("/admin/marketing", "📊 Marketing ROI", "email + social + traffic"),
+            ("/admin/reports", "📄 Report orders", "paid niche-validation queue"),
             ("/admin/emails", "📨 Email Studio", "compose, switches & scheduling"),
             ("/admin/social", "📣 Social publishing", "tracked posts"),
             ("/admin/socialengines", "🔌 Social engines", "test + publish natively"),
@@ -7377,6 +7547,8 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
                 return self._admin_backup()
             if path == "/admin/marketing":
                 return self._admin_marketing()
+            if path == "/admin/reports":
+                return self._admin_reports(q)
             if path == "/admin/funnel":
                 return self._admin_funnel()
             if path == "/admin/variants":
@@ -7608,6 +7780,8 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
                 return self._reset_post()
             if parsed.path == "/subscribe":
                 return self._subscribe()
+            if parsed.path == "/report/order":
+                return self._report_order()
             if parsed.path == "/price-alert":
                 return self._price_alert()
             if parsed.path == "/api/track":
@@ -7712,6 +7886,8 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
             cms_section = re.match(r"^/api/cms/pages/([0-9]+)/sections/([0-9]+)$", parsed.path)
             if cms_section:
                 return self._cms_update_section(cms_section.group(1), cms_section.group(2))
+            if parsed.path == "/api/reports":
+                return self._reports_api()
             if parsed.path == "/api/subscribers":
                 return self._subscribers_json()
             if parsed.path == "/api/ai/test":
@@ -8024,7 +8200,8 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
         rep = body.get("report")
         if isinstance(rep, dict):
             for src, dst in (("price", "report_price"),
-                             ("checkout_url", "report_checkout_url")):
+                             ("checkout_url", "report_checkout_url"),
+                             ("alert_email", "report_alert_email")):
                 if src in rep:
                     _set_setting(dst, str(rep.get(src) or "").strip())
         # Market-demography targeting profile (region / interest / persona).
@@ -14767,6 +14944,127 @@ fresh();
             "urls": ["/n/" + slug] + [c["url"] for c in topics_created],
         })
 
+    def _reports_api(self):
+        """POST /api/reports — move a report order through its lifecycle.
+
+        The order table is the fulfilment queue; this is the only writer besides
+        the public intake, so every state change is owner-driven and auditable
+        via `updated_at`. Accepts a JSON body or a native form post.
+        """
+        body = self._body()
+        try:
+            oid = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            oid = 0
+        status = str(body.get("status") or "").strip().lower()
+        if oid <= 0:
+            return self._send(400, {"ok": False, "error": "missing order id"})
+        if status not in _REPORT_STATUSES:
+            return self._send(400, {"ok": False, "error": "invalid status"})
+        with _lock:
+            conn = _db()
+            cur = conn.execute(
+                "UPDATE report_orders SET status=?, updated_at=datetime('now') "
+                "WHERE id=?", (status, oid))
+            changed = cur.rowcount
+            conn.commit()
+            conn.close()
+        if _wants_html(self):
+            return self._send_empty(
+                303, "/admin/reports", (("Cache-Control", "no-store"),))
+        return self._send(200 if changed else 404,
+                          {"ok": bool(changed), "id": oid, "status": status})
+
+    def _admin_reports(self, q):
+        """Owner queue for the done-for-you report: who asked, for what niche,
+        and what still has to happen. Reads survive SMTP outages, which is why
+        the order is stored before any email is attempted."""
+        status = ((q.get("status") or [""])[0] or "").strip().lower()
+        if status not in _REPORT_STATUSES:
+            status = ""
+        where, args = ("WHERE status=?", (status,)) if status else ("", ())
+        with _lock:
+            conn = _db()
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM report_orders %s ORDER BY id DESC LIMIT 500"
+                % where, args).fetchall()]
+            counts = {s: 0 for s in _REPORT_STATUSES}
+            for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM report_orders "
+                    "GROUP BY status"):
+                counts[r["status"]] = r["n"]
+            total = sum(counts.values())
+            conn.close()
+        _d = seo._clean
+        chips = ['<a class="btn %s" href="/admin/reports">All (%d)</a>'
+                 % ("on" if not status else "", total)]
+        for s in _REPORT_STATUSES:
+            chips.append('<a class="btn %s" href="/admin/reports?status=%s">'
+                         '%s (%d)</a>'
+                         % ("on" if status == s else "", s, s.title(),
+                            counts.get(s, 0)))
+        def actions(o):
+            out = []
+            for s, label in (("paid", "Mark paid"), ("delivered", "Mark delivered"),
+                             ("refunded", "Refund"), ("spam", "Spam"),
+                             ("new", "Reopen")):
+                if s == o["status"]:
+                    continue
+                out.append(
+                    '<form method="post" action="/api/reports" style="display:inline">'
+                    '<input type="hidden" name="id" value="%d">'
+                    '<input type="hidden" name="status" value="%s">'
+                    '<button class="btn" type="submit">%s</button></form>'
+                    % (o["id"], s, label))
+            return " ".join(out)
+        trs = "".join(
+            '<tr><td class="ct">#%d</td><td>%s</td>'
+            '<td><b>%s</b><br><span class="hint">%s</span></td>'
+            '<td><a href="mailto:%s?subject=%s">%s</a></td>'
+            '<td><span class="badge">%s</span><br>%s</td>'
+            '<td>%s</td><td class="hint">%s</td></tr>'
+            % (o["id"], _d(o["created_at"] or ""), _d(o["niche"]),
+               _d(o["decision"] or ""), _d(o["email"]),
+               _d("Your %s Niche Validation Report" % (o["niche"] or "")),
+               _d(o["email"]), _d(o["status"]), actions(o),
+               _d((o["notes"] or "").replace("\n", " ")),
+               _d(o["updated_at"] or ""))
+            for o in rows) or (
+            '<tr><td colspan="7" class="hint">No report orders yet. Share '
+            '<a href="/report">/report</a> or reply to a warm lead to start '
+            'the queue.</td></tr>')
+        new_count = counts.get("new", 0)
+        banner = (
+            '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
+            'border:1px solid #b8860b;background:#2a230f;color:#ffd479">'
+            '<b>%d new order%s waiting.</b> Reply to each buyer with a payment '
+            'link, then mark it paid.</div>'
+            % (new_count, "" if new_count == 1 else "s")) if new_count else ""
+        body = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report orders — pstore</title><link rel="stylesheet" href="/style.css">
+<meta name="robots" content="noindex,nofollow"></head><body>
+<header id="top"><a class="logo" href="/"><span class="mark">P</span><span>pstore</span></a>
+<div class="hero"><h1>Report <span>orders.</span></h1>
+<p class="tagline">Every request to validate a niche, stored before any email is sent. Alerts are best-effort; this queue is the source of truth.</p></div>
+{self._admin_nav('reports')}
+</header>
+<main class="wrap">
+{banner}
+<section class="card"><div class="row" style="flex-wrap:wrap;gap:8px">{''.join(chips)}</div></section>
+<section class="card"><h2>Orders</h2>
+<div style="overflow-x:auto"><table>
+<thead><tr><th>#</th><th>When</th><th>Niche / decision</th><th>Buyer</th>
+<th>Status</th><th>Actions</th><th>Updated</th></tr></thead>
+<tbody>{trs}</tbody></table></div>
+<p class="hint" style="margin-top:10px">Alert inbox: <b>{_d(_report_alert_email())}</b>
+&middot; checkout: {_d(_report_settings()['checkout_url'] or 'not configured (email orders)')}
+&middot; price: {_d(_report_settings()['price'])}</p>
+</section>
+</main>
+</body></html>"""
+        return self._send(200, body, "text/html; charset=utf-8")
+
     def _admin_marketing(self):
         """Unified digital-marketing ROI hub: email + social + organic traffic on
         one page, with next-best-action recommendations."""
@@ -14979,15 +15277,21 @@ fresh();
             '<label>Price label<input name="price" value="%s" placeholder="$49"></label>'
             '<label>Stripe Payment Link<input name="checkout_url" value="%s" '
             'placeholder="https://buy.stripe.com/..."></label>'
+            '<label>Lead alert inbox<input name="alert_email" value="%s" '
+            'placeholder="you@example.com — where new orders are emailed"></label>'
             '</div><button class="warm" type="submit">Save report offer</button>'
             '<span id="reportmsg" class="msg"></span></form>'
             '<p class="hint" style="margin-top:10px">No webhook is required: you '
-            'are selling a service, not a download. Leaving the link blank keeps '
-            'the mailto order CTA. Live page: <a href="/report">/report</a> · '
-            'free sample: <a href="/report/sample.pdf">/report/sample.pdf</a>.</p>'
+            'are selling a service, not a download. Every request is stored at '
+            '<a href="/admin/reports">Report orders</a> and emailed to the alert '
+            'inbox. With no payment link the buyer gets an email-order reply; '
+            'with one they go straight to checkout, tagged with the order id. '
+            'Live page: <a href="/report">/report</a> · free sample: '
+            '<a href="/report/sample.pdf">/report/sample.pdf</a>.</p>'
             '<script>async function reportSave(){const o={'
             'price:document.querySelector("#reportfrm input[name=price]").value,'
-            'checkout_url:document.querySelector("#reportfrm input[name=checkout_url]").value};'
+            'checkout_url:document.querySelector("#reportfrm input[name=checkout_url]").value,'
+            'alert_email:document.querySelector("#reportfrm input[name=alert_email]").value};'
             'const m=document.querySelector("#reportmsg");m.textContent="Saving…";'
             'let r,d;try{r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},'
             'body:JSON.stringify({report:o})});d=await r.json();}catch(e){'
@@ -14995,7 +15299,7 @@ fresh();
             'm.textContent=(r.ok?"✓ Report offer saved":"✗ "+JSON.stringify(d||{}));'
             'if(r.ok)setTimeout(()=>location.reload(),700);}\n</script></section>'
             % (report_ready, report_env, _d(p["report"]["price"]),
-               _d(p["report"]["checkout_url"]))
+               _d(p["report"]["checkout_url"]), _d(p["report"]["alert_email"]))
         )
         body = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16226,6 +16530,69 @@ document.addEventListener("click", async function(e){{
             conn.commit()
             conn.close()
 
+    def _report_order(self):
+        """POST /report/order — take a self-serve report order.
+
+        The buyer tells us the niche *before* paying, so the order is stored and
+        the owner alerted even when no payment rail exists. With a checkout link
+        configured the buyer is then sent to it with the order id attached;
+        without one they get an honest "we'll reply with a payment link" page.
+        The mailto CTA is no longer the only way in, and nothing is lost when the
+        owner is asleep.
+        """
+        key = "report-order|" + security.client_key(self.headers, self._client_ip())
+        if not security.SUBSCRIBE_LIMITER.hit(key):
+            return self._report_order_error(
+                429, "Too many requests from this device — try again shortly.")
+        body = self._body()
+        email = str(body.get("email") or "").strip().lower()
+        niche = " ".join(str(body.get("niche") or "").split())[:120]
+        decision = str(body.get("decision") or "").strip()[:80]
+        notes = str(body.get("notes") or "").strip()[:2000]
+        ref = str(body.get("ref") or "").strip()[:80]
+        utm_source = str(body.get("utm_source") or "").strip()[:40]
+        source = ("report-order:" + ref)[:40] if ref else "report-order"
+        if not _EMAIL_RE.match(email):
+            return self._report_order_error(200, "That email doesn't look right.")
+        if len(email) > 200:
+            return self._report_order_error(200, "Email too long.")
+        if len(niche) < 2:
+            return self._report_order_error(
+                200, "Add the niche (or product idea) you want validated.")
+        st = _report_settings()
+        order = _record_report_order(
+            email, niche, decision, notes, st["price"], source=source,
+            ip=(self._client_ip() or "")[:64],
+            user_agent=(self.headers.get("User-Agent") or "")[:255],
+            ref=ref, utm_source=utm_source)
+        checkout = _report_checkout_with_order(st["checkout_url"], order["id"],
+                                               email)
+        threading.Thread(target=_notify_report_lead, args=(order, checkout),
+                         daemon=True).start()
+        if _wants_html(self):
+            if checkout:
+                return self._send_empty(
+                    303, checkout, (("Cache-Control", "no-store"),))
+            page = seo.render_form_result(
+                "Request received",
+                "I've got your request to validate %s. You'll get a secure "
+                "payment link by email, and the report is delivered within 48 "
+                "hours of payment." % niche,
+                cta_label="Read the free sample report",
+                cta_href="/report/sample.pdf")
+            return self._send(200, page, "text/html; charset=utf-8")
+        return self._send(200, {"ok": True, "id": order["id"],
+                                "checkout": checkout,
+                                "message": "Request received — check your inbox."})
+
+    def _report_order_error(self, code, message):
+        if _wants_html(self):
+            page = seo.render_form_result(
+                "We couldn't take that order", message,
+                cta_label="Back to the report", cta_href="/report")
+            return self._send(code, page, "text/html; charset=utf-8")
+        return self._send(code, {"ok": False, "error": message})
+
     def _subscribe(self):
         key = "sub|" + security.client_key(self.headers, self._client_ip())
         if not security.SUBSCRIBE_LIMITER.hit(key):
@@ -16300,6 +16667,11 @@ document.addEventListener("click", async function(e){{
         if is_new and keyword:
             threading.Thread(target=_send_welcome_email, args=(sid, keyword),
                              daemon=True).start()
+        # A niche submitted on /report is buying intent, not just a newsletter
+        # signup — surface it to the owner while it is still warm.
+        if is_new and keyword and source == "report":
+            threading.Thread(target=_notify_report_interest,
+                             args=(email, keyword), daemon=True).start()
         # A browser that got here by submitting the form natively (no JS) must
         # get a page, not the JSON we hand courier.js -- and it must not be shown
         # the signed PDF token.
@@ -19409,6 +19781,10 @@ does not fit in a web page.</p>
         checkout = (os.environ.get("PSTORE_REPORT_CHECKOUT")
                     or _get_setting("report_checkout_url", "") or "").strip()
         contact = seo.CONTACT_EMAIL
+        _q = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(getattr(self, "path", "") or "").query)
+        _ref = (_q.get("ref") or [""])[0].strip()[:80]
+        _utm = (_q.get("utm_source") or [""])[0].strip()[:40]
         subject = urllib.parse.quote("Niche Validation Report — order")
         mail_body = urllib.parse.quote(
             "Hi — I'd like a Niche Validation Report.\n\n"
@@ -19472,6 +19848,41 @@ does not fit in a web page.</p>
             "A ranked shortlist and the 90-day plan to reach the first $1,000.",
             "Delivered as a PDF within 48 hours. One payment, no subscription.",
         ))
+        order_hint = (
+            "You confirm the niche above, then pay %s on the secure checkout."
+            % seo._clean(price) if checkout else
+            "We email you a secure payment link, then deliver the PDF within "
+            "48 hours of payment.")
+        order_button = ("Continue to secure checkout" if checkout else
+                        "Request my report &mdash; %s" % seo._clean(price))
+        order_form = """<div id="order" style="margin:18px 0">
+<h2 style="margin-top:0">Start my report</h2>
+<p class="hint" style="margin-top:0">Tell us the niche first. Nothing is
+charged on this page &mdash; we store your request and reply with the next step
+straight away.</p>
+<form class="courier" action="/report/order" method="post">
+<input type="hidden" name="ref" value="%s">
+<input type="hidden" name="utm_source" value="%s">
+<label style="display:block;font-size:12.5px;color:var(--muted);font-weight:700">Email
+<input type="email" name="email" required autocomplete="email"
+ placeholder="you@example.com" style="width:100%%;padding:12px 14px;border:1px solid var(--border);border-radius:12px;margin:6px 0 10px;background:#fff"></label>
+<label style="display:block;font-size:12.5px;color:var(--muted);font-weight:700">Niche or product idea to validate
+<input name="niche" required maxlength="120" placeholder="e.g. gold jewelry"
+ style="width:100%%;padding:12px 14px;border:1px solid var(--border);border-radius:12px;margin:6px 0 10px;background:#fff"></label>
+<label style="display:block;font-size:12.5px;color:var(--muted);font-weight:700">What are you deciding?
+<select name="decision" style="width:100%%;padding:12px 14px;border:1px solid var(--border);border-radius:12px;margin:6px 0 10px;background:#fff">
+<option>Start a new site</option>
+<option>Pick a product to promote</option>
+<option>Enter a new market</option>
+<option>Something else</option>
+</select></label>
+<label style="display:block;font-size:12.5px;color:var(--muted);font-weight:700">Anything else? (optional)
+<textarea name="notes" rows="3" maxlength="2000" placeholder="Budget, deadline, traffic you already have..."
+ style="width:100%%;padding:12px 14px;border:1px solid var(--border);border-radius:12px;margin:6px 0 10px;background:#fff"></textarea></label>
+<button class="btn btn-primary btn-lg" type="submit">%s</button>
+<p class="hint">%s</p>
+</form>
+</div>""" % (seo._clean(_ref), seo._clean(_utm), order_button, order_hint)
         body = """%s
 <main class="page">
 <article class="card offer">
@@ -19481,6 +19892,7 @@ whether the Amazon commission pays for the work, and exactly what it takes to
 reach the first $1,000.</p>
 <div class="offer-price">%s <span>one report &middot; no subscription</span></div>
 <ul class="offer-list">%s</ul>
+%s
 <p><a class="btn btn-primary btn-lg" href="%s">%s</a></p>
 <p class="hint">%s</p>
 <p><a href="/report/sample.pdf">Read a real sample report (PDF)</a> &mdash; no
@@ -19531,10 +19943,10 @@ The niche you want validated (optional)
 </form>
 </section>
 </main>
-""" % (seo._page_header(), seo._clean(price), bullets, seo._clean(cta),
-       cta_label,
-       ("Checkout opens on Stripe. " if checkout
-        else "Email your niche and we reply with a payment link. "),
+""" % (seo._page_header(), seo._clean(price), bullets, order_form,
+       seo._clean(cta), cta_label,
+       ("Prefer to pay directly? Use the button above. " if checkout
+        else "Prefer email? Use the button above and we reply with a payment link. "),
        bullets, seo._clean(contact), seo._clean(contact))
         return self._send(200, head + body.encode("utf-8") + seo._footer(),
                           "text/html; charset=utf-8")
