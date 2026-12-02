@@ -8,6 +8,7 @@ These tests pin the replacements: every request is persisted before any email is
 attempted, the owner is alerted (best-effort), and a configured checkout carries
 the order id so the charge and the report can be matched.
 """
+import json
 import os
 import shutil
 import sqlite3
@@ -15,11 +16,13 @@ import sys
 import tempfile
 import unittest
 import unittest.mock as mock
+import urllib.error
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mailer
+import paddle
 import security
 import server
 
@@ -264,6 +267,40 @@ class TestReportOrderIntake(unittest.TestCase):
         self.assertEqual("marketing", server.Handler._function_for_path("/admin/reports"))
         self.assertEqual("marketing", server.Handler._function_for_path("/api/reports"))
 
+    def test_paddle_configured_redirects_to_hosted_checkout(self):
+        h = FakeHandler({"email": "a@b.co", "niche": "gold jewelry"})
+        with mock.patch.object(server, "_report_settings",
+                               return_value={"price": "$49", "checkout_url": ""}), \
+             mock.patch.object(server.paddle, "configured", return_value=True), \
+             mock.patch.object(server.paddle, "create_checkout",
+                               return_value=("https://pay.paddle.io/checkout/x",
+                                             {"status": "draft"})) as cc:
+            server.Handler._report_order(h)
+        self.assertEqual(1, len(h.empty))
+        code, location = h.empty[0]
+        self.assertEqual(303, code)
+        self.assertIn("pay.paddle.io/checkout/x", location)
+        cc.assert_called_once()
+        self.assertEqual(self.leads[0][0]["id"],
+                         cc.call_args[0][0]["id"])
+        self.assertIn("pay.paddle.io", self.leads[0][1])
+
+    def test_paddle_refusal_falls_back_to_email_order(self):
+        h = FakeHandler({"email": "a@b.co", "niche": "gold jewelry"})
+        with mock.patch.object(server, "_report_settings",
+                               return_value={"price": "$49", "checkout_url": ""}), \
+             mock.patch.object(server.paddle, "configured", return_value=True), \
+             mock.patch.object(
+                 server.paddle, "create_checkout",
+                 return_value=(None, {
+                     "error": "transaction_checkout_not_enabled"})):
+            server.Handler._report_order(h)
+        code, body, ctype = h.sent[-1]
+        self.assertEqual(200, code)
+        self.assertIn("Request received", body.decode("utf-8"))
+        self.assertEqual(1, len(self._orders()))
+        self.assertEqual("", self.leads[0][1])
+
 
 class TestReportsApi(unittest.TestCase):
     @classmethod
@@ -391,6 +428,69 @@ class TestNotifyLead(unittest.TestCase):
         self.assertEqual("alerts@example.com", to)
         self.assertIn("warm@example.com", body)
         self.assertEqual("warm@example.com", kw.get("reply_to"))
+
+
+class TestPaddleClient(unittest.TestCase):
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {
+            "PADDLE_API_KEY": "pdl_test_x",
+            "PADDLE_PRICE_ID": "pri_test_1",
+            "PADDLE_ENV": "live",
+        }, clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_unconfigured_without_keys(self):
+        with mock.patch.dict(os.environ, {"PADDLE_API_KEY": ""}, clear=False):
+            self.assertFalse(paddle.configured())
+            url, info = paddle.create_checkout({"id": 1})
+        self.assertIsNone(url)
+        self.assertEqual("not_configured", info["error"])
+
+    def test_creates_transaction_and_returns_checkout_url(self):
+        seen = {}
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"data": {
+                    "id": "txn_1", "status": "ready",
+                    "checkout": {"url": "https://pay.example/x"}}}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["body"] = json.loads(req.data.decode())
+            seen["auth"] = req.get_header("Authorization")
+            return Resp()
+
+        with mock.patch.object(paddle.urllib.request, "urlopen", fake_urlopen):
+            url, info = paddle.create_checkout(
+                {"id": 7, "source": "report-order:x", "niche": "gold"})
+        self.assertEqual("https://pay.example/x", url)
+        self.assertEqual("txn_1", info["transaction_id"])
+        self.assertEqual(paddle.LIVE_API + "/transactions", seen["url"])
+        self.assertEqual("Bearer pdl_test_x", seen["auth"])
+        self.assertEqual("pri_test_1", seen["body"]["items"][0]["price_id"])
+        self.assertEqual("7", seen["body"]["custom_data"]["order_id"])
+
+    def test_checkout_disabled_is_graceful(self):
+        import io
+        err = urllib.error.HTTPError(
+            paddle.LIVE_API, 400, "Bad Request", {},
+            io.BytesIO(json.dumps({"error": {
+                "code": "transaction_checkout_not_enabled"}}).encode()))
+        with mock.patch.object(paddle.urllib.request, "urlopen",
+                               side_effect=err):
+            url, info = paddle.create_checkout({"id": 7})
+        self.assertIsNone(url)
+        self.assertEqual("transaction_checkout_not_enabled", info["error"])
 
 
 if __name__ == "__main__":

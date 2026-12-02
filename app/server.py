@@ -51,6 +51,7 @@ import market_engine
 import niche
 import oauth
 import paapi
+import paddle
 import payments
 import pricedrop
 import report as report_mod
@@ -1903,6 +1904,8 @@ def _report_settings():
         "env_locked": bool(os.environ.get("PSTORE_REPORT_CHECKOUT")
                            or os.environ.get("PSTORE_REPORT_PRICE")
                            or os.environ.get("PSTORE_REPORT_ALERT")),
+        "paddle": paddle.configured(),
+        "paddle_env": paddle.environment() if paddle.configured() else "",
     }
 
 
@@ -15252,19 +15255,31 @@ fresh();
                _d(self._site_base()), p["paid"]["orders"], p["paid"]["entitlements"])
         )
         _rep_live = bool(p["report"]["checkout_url"])
-        report_ready = (
-            '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
-            'border:1px solid #1f7a4d;background:#0f2a1e;color:#8ff0bd">'
-            '<b>● Live checkout.</b> /report is serving, in the sitemap and in '
-            'the footer. Orders arrive in Stripe and you deliver the PDF by hand '
-            'within 48 hours.</div>'
-            if _rep_live else
-            '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
-            'border:1px solid var(--border);background:var(--bg-soft);'
-            'color:var(--muted)"><b>○ Email orders only.</b> The page is live and '
-            'takes orders through a prefilled email, but no self-serve checkout '
-            'is attached. Paste a Stripe Payment Link below to switch the CTA to '
-            'an order button.</div>')
+        _rep_paddle = bool(p["report"].get("paddle"))
+        if _rep_paddle:
+            report_ready = (
+                '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
+                'border:1px solid #1f7a4d;background:#0f2a1e;color:#8ff0bd">'
+                '<b>● Paddle configured (%s).</b> Orders create a Paddle '
+                'transaction; the buyer lands on Paddle&rsquo;s hosted checkout '
+                'and you deliver the PDF by hand. If Paddle refuses a checkout '
+                '(e.g. onboarding incomplete) the order safely falls back to '
+                'email.</div>' % _d(p["report"].get("paddle_env") or "sandbox"))
+        elif _rep_live:
+            report_ready = (
+                '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
+                'border:1px solid #1f7a4d;background:#0f2a1e;color:#8ff0bd">'
+                '<b>● Live checkout.</b> /report is serving, in the sitemap and in '
+                'the footer. Orders arrive in Stripe and you deliver the PDF by hand '
+                'within 48 hours.</div>')
+        else:
+            report_ready = (
+                '<div style="padding:10px 13px;border-radius:10px;margin:0 0 12px;'
+                'border:1px solid var(--border);background:var(--bg-soft);'
+                'color:var(--muted)"><b>○ Email orders only.</b> The page is live and '
+                'takes orders through a prefilled email, but no self-serve checkout '
+                'is attached. Set Paddle keys or paste a Stripe Payment Link below '
+                'to switch the CTA to an order button.</div>')
         report_env = (
             '<p class="hint" style="color:#ffd479">PSTORE_REPORT_* env vars are '
             'set and override these fields. Change them in Render to edit here.</p>'
@@ -16534,11 +16549,12 @@ document.addEventListener("click", async function(e){{
         """POST /report/order — take a self-serve report order.
 
         The buyer tells us the niche *before* paying, so the order is stored and
-        the owner alerted even when no payment rail exists. With a checkout link
-        configured the buyer is then sent to it with the order id attached;
-        without one they get an honest "we'll reply with a payment link" page.
-        The mailto CTA is no longer the only way in, and nothing is lost when the
-        owner is asleep.
+        the owner alerted even when no payment rail exists. Paddle is tried
+        first (a hosted checkout carrying the order id in custom_data); if it
+        is unconfigured or refuses checkout — e.g. account onboarding is still
+        incomplete — we fall back to the configured link and then to an honest
+        "we'll reply with a payment link" page. A buyer never reaches a broken
+        checkout just because Paddle is mid-onboarding.
         """
         key = "report-order|" + security.client_key(self.headers, self._client_ip())
         if not security.SUBSCRIBE_LIMITER.hit(key):
@@ -16565,8 +16581,15 @@ document.addEventListener("click", async function(e){{
             ip=(self._client_ip() or "")[:64],
             user_agent=(self.headers.get("User-Agent") or "")[:255],
             ref=ref, utm_source=utm_source)
-        checkout = _report_checkout_with_order(st["checkout_url"], order["id"],
-                                               email)
+        checkout = ""
+        if paddle.configured():
+            checkout, pinfo = paddle.create_checkout(order, email)
+            if not checkout:
+                print("[pstore] report-order: paddle checkout unavailable (%s), "
+                      "falling back" % pinfo.get("error", "unknown"), flush=True)
+        if not checkout:
+            checkout = _report_checkout_with_order(
+                st["checkout_url"], order["id"], email)
         threading.Thread(target=_notify_report_lead, args=(order, checkout),
                          daemon=True).start()
         if _wants_html(self):
