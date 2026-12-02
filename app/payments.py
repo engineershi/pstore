@@ -489,16 +489,36 @@ def handle_event(event):
         result["error"] = "no buyer email on the event"
         return result
     obj = (event.get("data") or {}).get("object") or {}
+    # A completed Checkout Session is not necessarily paid: delayed/async
+    # methods and unpaid sessions also emit this event. Never mint access for
+    # money that has not settled.
+    if etype == "checkout.session.completed":
+        if str(obj.get("payment_status") or "").lower() != "paid":
+            _remember(event_id, etype, email, "")
+            result["error"] = "checkout session not paid"
+            return result
+    elif etype == "charge.succeeded":
+        if obj.get("paid") is False or \
+                str(obj.get("status") or "succeeded").lower() != "succeeded":
+            _remember(event_id, etype, email, "")
+            result["error"] = "charge not paid"
+            return result
     product = _product_of(event, "playbook")
-    amount = obj.get("amount_total")
+    amount = obj.get("amount_total") if etype == "checkout.session.completed" \
+        else obj.get("amount")
     currency = obj.get("currency") or "usd"
     ref = str(obj.get("id") or event_id or "")
     if _already_seen(event_id):
         result["duplicate"] = True
         return result
-    _remember(event_id, etype, email, product)
+    # Grant first, remember only on success. The old order recorded the event
+    # before grant(), so a DB hiccup made every retry look like a duplicate and
+    # the buyer was charged without ever receiving access.
     result["granted"] = grant(email, product, ref,
                               int(amount or 0), str(currency))
     if result["granted"]:
+        _remember(event_id, etype, email, product)
         result["delivered"] = deliver(email)
+    else:
+        result["error"] = "grant failed"
     return result

@@ -1025,6 +1025,26 @@ class TestMmeWaveB(unittest.TestCase):
         self.assertIn("gate-unlock", html)
         self.assertIn("Espresso A", html)
 
+    def test_vs_canonical_uses_the_stored_topic_slug(self):
+        # The sitemap lists the stored slug, but the renderer used to rebuild a
+        # canonical from the full product titles. Every live /vs/ page therefore
+        # canonicalised to a different (likely 404) URL and could not rank as
+        # the URL that was submitted.
+        items = [
+            {"asin": "AAA", "title": "Espresso A", "price": 99.0,
+             "stars": 4.5, "reviews": 300, "currency": "USD",
+             "url": "https://www.amazon.com/dp/AAA"},
+            {"asin": "BBB", "title": "Espresso B", "price": 149.0,
+             "stars": 4.7, "reviews": 200, "currency": "USD",
+             "url": "https://www.amazon.com/dp/BBB"},
+        ]
+        html = seo.render_vs("Espresso A", "Espresso B", "AAA", "BBB",
+                             "espresso", "espresso", items,
+                             topic_slug="short-a-vs-short-b"
+                             ).decode("utf-8", "replace")
+        self.assertIn(seo.BASE_URL.rstrip("/") +
+                      "/n/espresso/short-a-vs-short-b", html)
+
     # ---- MME-7 sub_interests schema exists ----
 
     def test_sub_interests_table_exists(self):

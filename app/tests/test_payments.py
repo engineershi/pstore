@@ -129,6 +129,7 @@ class TestWebhookRoute(unittest.TestCase):
                 "id": "cs_test_123",
                 "amount_total": amount,
                 "currency": currency,
+                "payment_status": "paid",
                 "customer_details": {"email": email},
                 "metadata": {"product": "playbook"},
             }},
@@ -169,6 +170,32 @@ class TestWebhookRoute(unittest.TestCase):
         self.assertEqual(200, h.status)
         self.assertTrue(h.sent.get("duplicate"))
         self.assertEqual(1, len(self._sent))
+
+    def test_unpaid_session_is_not_granted(self):
+        ev = self._event(event_id="evt_unpaid")
+        ev["data"]["object"]["payment_status"] = "unpaid"
+        h = self._post(ev)
+        self.assertEqual(200, h.status)
+        self.assertFalse(h.sent.get("granted"))
+        self.assertFalse(payments.entitled("buyer@example.com"))
+        self.assertEqual(0, len(self._sent))
+
+    def test_failed_grant_is_retried_not_swallowed(self):
+        ev = self._event(event_id="evt_retry")
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            return len(calls) > 1
+
+        with patch.object(payments, "grant", side_effect=flaky):
+            h1 = self._post(ev)
+            self.assertFalse(h1.sent.get("granted"))
+            self.assertFalse(h1.sent.get("duplicate"))
+            h2 = self._post(ev)
+            self.assertTrue(h2.sent.get("granted"))
+            self.assertFalse(h2.sent.get("duplicate"))
+        self.assertEqual(2, len(calls))
 
     def test_missing_secret_refuses_everything(self):
         h = self._post(self._event(), env_secret="")

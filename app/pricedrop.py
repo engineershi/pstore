@@ -108,11 +108,36 @@ class PriceStore:
             self._unlock_path()
 
     def _lock_path(self):
-        # best-effort; file locking is optional in this stdlib-only sandbox
-        pass
+        # A separate .lock file survives the atomic os.replace() of the data
+        # file, so two writers cannot both load-modify-save and lose an update.
+        fh = None
+        try:
+            import fcntl
+            fh = open(self.path + ".lock", "a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            self._lock_fh = fh
+        except Exception:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            self._lock_fh = None
 
     def _unlock_path(self):
-        pass
+        fh = getattr(self, "_lock_fh", None)
+        if fh is None:
+            return
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            fh.close()
+        except Exception:
+            pass
+        self._lock_fh = None
 
     def baseline(self, asin):
         return self._data.get(asin.upper(), {}).get("price")
@@ -124,11 +149,15 @@ class PriceStore:
         self._data[key] = cur
         self.save()
 
-    def record(self, asin, price=None, reviews=None, when=None):
+    def record(self, asin, price=None, reviews=None, when=None, save=True):
         """Record a scan snapshot for an ASIN: price + review count seen today.
         Same-day snapshots replace each other (so daily scans don't spam the
         history); history is capped so the JSON stays small. Also seeds the
-        baseline price if it was never seen before."""
+        baseline price if it was never seen before.
+
+        ``save=False`` lets a bulk scan mutate many ASINs and persist once;
+        saving inside every ``record()`` rewrote the entire JSON file per
+        product (O(n²) write amplification on a catalogue of thousands)."""
         key = asin.upper()
         cur = self._data.setdefault(key, {})
         if cur.get("price") is None and price is not None:
@@ -145,7 +174,8 @@ class PriceStore:
             snaps.append({"ts": when, "price": price, "reviews": reviews})
         cur["snapshots"] = snaps[-16:]
         self._data[key] = cur
-        self.save()
+        if save:
+            self.save()
 
     def snapshots(self, asin):
         """Ascending (ts-sorted) snapshot list for an ASIN, or []."""

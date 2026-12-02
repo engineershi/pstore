@@ -111,6 +111,23 @@ class TestTopics(unittest.TestCase):
         # canonical points at the nested URL so it's a distinct page
         self.assertIn("/n/keto-snacks/%s" % t["slug"], html)
 
+    def test_public_niche_detail_withholds_scraped_ratings(self):
+        h = server.Handler.__new__(server.Handler)
+        h._topics_for = lambda slug: []
+        base = {"asin": "B0K", "title": "Keto Bar", "price": 9.99,
+                "stars": 4.5, "reviews": 50, "currency": "USD",
+                "url": "https://www.amazon.com/dp/B0K"}
+        scraped = {"keyword": "keto snacks", "products": [dict(base)]}
+        out = server.Handler._niche_public(h, scraped, "keto-snacks")
+        self.assertIsNone(out["products"][0]["stars"])
+        self.assertIsNone(out["products"][0]["reviews"])
+
+        licensed = {"keyword": "keto snacks",
+                    "products": [dict(base, source="paapi")]}
+        out = server.Handler._niche_public(h, licensed, "keto-snacks")
+        self.assertEqual(out["products"][0]["stars"], 4.5)
+        self.assertEqual(out["products"][0]["reviews"], 50)
+
     def test_item_list_jsonld_ranks_products(self):
         il = editorial.item_list_jsonld(
             [{"title": "A", "url": "https://a"}, {"title": "B", "url": "https://b"}],
@@ -177,11 +194,16 @@ class TestTopics(unittest.TestCase):
             c.execute("INSERT INTO clicks (slug, asin) VALUES ('keto-snacks', 'B0KETO')")
             c.commit(); c.close()
         orig = amazon.autosuggest
+        saved_ttl = amazon.CACHE_TTL
         amazon.autosuggest = lambda kw, limit=12: ["keto snack bars", "b"]
+        # The payload short-circuits to an empty "warming" response when the
+        # render cache is on; force the blocking compute path this test asserts.
+        amazon.CACHE_TTL = 0
         try:
             payload = server.Handler._opportunities_data(server.Handler.__new__(server.Handler))
         finally:
             amazon.autosuggest = orig
+            amazon.CACHE_TTL = saved_ttl
         winner = next((w for w in payload["winners"]
                        if w["slug"] == "keto-snacks"), None)
         self.assertIsNotNone(winner)

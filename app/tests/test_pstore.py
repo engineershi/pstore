@@ -980,12 +980,17 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(payload["key"], indexnow.key())
         self.assertGreaterEqual(payload["url_count"], 1)
 
-    def test_indexnow_submission_covers_topics_and_lp_and_blog(self):
+    def test_indexnow_submission_matches_the_sitemap(self):
         base = seo.BASE_URL.rstrip("/")
         with server._lock:
             conn = server._db()
+            # A relabel topic is noindex; a priced band with real inventory is
+            # indexable and belongs in both sitemap and IndexNow.
             conn.execute("INSERT OR IGNORE INTO topics (parent_slug, term, slug) "
                          "VALUES (?,?,?)", ("keto-snacks", "keto bars", "keto-bars"))
+            conn.execute("INSERT OR IGNORE INTO topics (parent_slug, term, slug) "
+                         "VALUES (?,?,?)", ("keto-snacks", "keto snacks under $15",
+                                            "under-15"))
             conn.commit()
             conn.close()
         captured = {}
@@ -999,18 +1004,20 @@ class TestRoutes(unittest.TestCase):
             indexnow._post = saved
             with server._lock:
                 conn = server._db()
-                conn.execute("DELETE FROM topics WHERE parent_slug=? AND slug=?",
-                             ("keto-snacks", "keto-bars"))
+                conn.execute("DELETE FROM topics WHERE parent_slug=? AND slug IN (?,?)",
+                             ("keto-snacks", "keto-bars", "under-15"))
                 conn.commit()
                 conn.close()
         self.assertEqual(st, 200)
         submitted = {u for u in (captured.get("urlList") or [])}
-        self.assertIn("%s/n/keto-snacks/keto-bars" % base, submitted,
-                      "topic long-tail page must be submitted to IndexNow")
-        self.assertIn("%s/lp/keto-snacks" % base, submitted,
-                      "landing page must be submitted to IndexNow")
+        self.assertIn("%s/n/keto-snacks/under-15" % base, submitted,
+                      "indexable long-tail page must be submitted to IndexNow")
         self.assertIn("%s/blog" % base, submitted,
                       "/blog must be submitted to IndexNow")
+        self.assertNotIn("%s/n/keto-snacks/keto-bars" % base, submitted,
+                         "noindex relabel topic must not be submitted")
+        self.assertNotIn("%s/lp/keto-snacks" % base, submitted,
+                         "noindex landing page must not be submitted")
 
     def test_sitemap_xml(self):
         st, ctype, body = self._get("/sitemap.xml")
@@ -2543,9 +2550,38 @@ class TestRoutes(unittest.TestCase):
             first = srv._autosend_tick()
             self.assertIn(first, ("sent", "fail"))  # no subscribers -> sent(ok) or smtp-unconfigured
             second = srv._autosend_tick()
-            self.assertEqual(second, "done")  # marker persisted, slot won't resend
+            if first == "sent":
+                self.assertEqual(second, "done")  # marker persisted, slot won't resend
+            else:
+                self.assertEqual(second, "fail")  # failure must retry, not burn the day
         finally:
             srv._AUTOSEND_HOURS, srv._AUTOSEND_LAST_KEY = saved_hours, saved_marker
+
+    def test_autosend_all_sends_failed_does_not_burn_the_slot(self):
+        import datetime as dt
+        import server as srv
+        saved = (srv._AUTOSEND_HOURS, srv._AUTOSEND_LAST_KEY,
+                 srv.Handler._sequence_send, srv.Handler._telegram_feed,
+                 srv._get_setting("autosend.enabled", ""),
+                 srv._get_setting("pricedrop.send_mode", ""))
+        srv._AUTOSEND_HOURS = [dt.datetime.utcnow().hour]
+        srv._AUTOSEND_LAST_KEY = "autosend.fail_test_last"
+        # The sequence reports ok=True even when every SMTP hand-off failed;
+        # sent=0 + errors>0 is the failure signal that must not burn the slot.
+        srv.Handler._sequence_send = lambda self: {
+            "payload": {"ok": True, "sent": 0, "errors": 2}}
+        srv.Handler._telegram_feed = lambda self, drops=None, dry=False, cap=20: {
+            "sent": 0}
+        srv._set_setting("autosend.enabled", "1")
+        srv._set_setting("pricedrop.send_mode", "manual")
+        try:
+            self.assertEqual(srv._autosend_tick(), "fail")
+            self.assertEqual(srv._get_setting(srv._AUTOSEND_LAST_KEY) or "", "")
+        finally:
+            (srv._AUTOSEND_HOURS, srv._AUTOSEND_LAST_KEY,
+             srv.Handler._sequence_send, srv.Handler._telegram_feed) = saved[:4]
+            srv._set_setting("autosend.enabled", saved[4])
+            srv._set_setting("pricedrop.send_mode", saved[5])
 
     def test_login_wrong_password(self):
         st, _, set_cookie, body = self._raw(

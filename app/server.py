@@ -1741,6 +1741,8 @@ def _pricedrop_scan(rows, min_pct):
             "last_run": "", "error": err, "beat": now}))
 
     _progress()
+    store_dirty = 0
+    store_can_save = hasattr(store, "save")
     if todo:
         try:
             from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -1789,10 +1791,22 @@ def _pricedrop_scan(rows, min_pct):
                             it = items[0]
                             price = it.get("price")
                             if price is not None:
-                                # Checkpoint durably, now: a pass interrupted
-                                # by a deploy resumes from here.
-                                store.record(asin, price=price,
-                                             reviews=it.get("reviews"))
+                                # Batch persistence: record() alone must not
+                                # rewrite the whole JSON file per ASIN. A
+                                # periodic checkpoint keeps a crash-resume
+                                # window without O(n²) write amplification.
+                                try:
+                                    store.record(asin, price=price,
+                                                 reviews=it.get("reviews"),
+                                                 save=False)
+                                except TypeError:
+                                    # Test doubles / older stores predate the
+                                    # batch flag; keep the call compatible.
+                                    store.record(asin, price=price,
+                                                 reviews=it.get("reviews"))
+                                store_dirty += 1
+                                if store_can_save and store_dirty % 200 == 0:
+                                    store.save()
                                 fresh[asin] = price
                             rv = it.get("reviews")
                             if rv is not None:
@@ -1805,6 +1819,12 @@ def _pricedrop_scan(rows, min_pct):
             pool.shutdown(wait=False, cancel_futures=True)
         except Exception as e:
             error = str(e)[:160]
+        if store_dirty and store_can_save:
+            try:
+                store.save()
+            except Exception as e:
+                error = error or ("price store save failed: %s"
+                                  % str(e)[:120])
     try:
         result = pricedrop.check(rows, fresh, store=store, min_drop_pct=min_pct)
         result["checked"] = checked
@@ -3000,18 +3020,31 @@ def _thin_topic_paths():
     return out
 
 
+def _path_only(path):
+    """The request path without its query string or fragment.
+
+    Route predicates compare against stored, bare paths. Passing ``self.path``
+    straight through meant ``/n/<parent>/<term>?utm_source=...`` no longer
+    matched the thin-topic set, so a tracking link flipped a noindex relabel
+    into an indexable, self-canonical page. Strip here once, at the predicate
+    boundary, rather than trusting every caller to do it.
+    """
+    return (path or "").split("?", 1)[0].split("#", 1)[0]
+
+
 def _path_is_thin_topic(path):
     """True when `path` is a nested /n/<parent>/<term> page whose only content
     is the parent's product list re-headed with the child's term."""
     if _thin_topics_indexable():
         return False
-    m = _THIN_TOPIC_RE.match(path or "")
-    return bool(m) and (path or "").rstrip("/") in _thin_topic_paths()
+    p = _path_only(path)
+    m = _THIN_TOPIC_RE.match(p)
+    return bool(m) and p.rstrip("/") in _thin_topic_paths()
 
 
 def _thin_topic_parent(path):
     """The parent hub a thin topic page should canonicalise to."""
-    m = _THIN_TOPIC_RE.match(path or "")
+    m = _THIN_TOPIC_RE.match(_path_only(path))
     return "/n/%s" % m.group(1) if m else ""
 
 
@@ -3303,7 +3336,7 @@ def _noindex_reason(path):
     serving `noindex,nofollow`. Add a new reason here and every caller inherits
     it; never re-check it downstream.
     """
-    p = path or ""
+    p = _path_only(path)
     if _path_is_held(p):
         return "consolidation"
     if _path_is_thin_topic(p):
@@ -3364,7 +3397,7 @@ def _force_noindex(body, path):
     """
     if not body:
         return body
-    p = path or ""
+    p = _path_only(path)
     why = _noindex_reason(p)
     if why is None:
         return body
@@ -7587,9 +7620,6 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
                 return self._stripe_webhook()
             if parsed.path == "/api/telegram/hook":
                 return self._telegram_hook()
-            if parsed.path == "/api/telegram/feed":
-                body = self._body()
-                return self._send(200, self._telegram_feed(dry=bool(body.get("dry_run"))))
             if parsed.path.startswith("/api/public/"):
                 return self._send(405, {"error": "method not allowed",
                                         "hint": "public API is read-only"})
@@ -7662,6 +7692,9 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
                 return self._telegram_state_api()
             if parsed.path == "/api/telegram/config":
                 return self._telegram_config_api()
+            if parsed.path == "/api/telegram/feed":
+                body = self._body()
+                return self._send(200, self._telegram_feed(dry=bool(body.get("dry_run"))))
             if parsed.path == "/api/telegram/broadcast":
                 return self._telegram_broadcast_api()
             if parsed.path == "/api/tools/launch":
@@ -7842,6 +7875,30 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
 
     def _save_settings(self):
         body = self._body()
+        # `/api/settings` is owned by the `content` function, but it also
+        # writes credentials and revenue routing. A CMS-only teammate must not
+        # be able to set the PA-API keys, social tokens, AI keys, affiliate tag,
+        # Stripe webhook secret or checkout URLs. Gate by section, not by the
+        # whole route, so the content editor keeps its legitimate settings.
+        try:
+            funcs = self._granted_functions()
+            privileged = self._session_uid() is None
+        except AttributeError:  # lightweight unit-test handler stubs
+            funcs, privileged = set(ALL_FUNCTIONS), True
+        can_keys = privileged or "keys" in funcs
+        can_money = privileged or "marketing" in funcs or "keys" in funcs
+        can_email = privileged or "email" in funcs or "marketing" in funcs
+        if not can_money and any(k in body for k in
+                                 ("paid", "report", "affiliate_tag")):
+            return self._send(403, {"ok": False,
+                                    "error": "Only the owner or a marketing/keys role can change revenue settings."})
+        if not can_keys and any(k in body for k in
+                                ("paapi", "scraper", "ai", "social")):
+            return self._send(403, {"ok": False,
+                                    "error": "Only the owner or a keys role can change API credentials."})
+        if not can_email and "email" in body:
+            return self._send(403, {"ok": False,
+                                    "error": "Only the owner or an email/marketing role can change email limits."})
         # Read persisted PA-API values BEFORE taking _lock so we can preserve
         # unsubmitted fields (calling _get_setting inside the lock would deadlock).
         _paapi_prior = {f: _get_setting("paapi.%s" % f) for f in
@@ -8689,7 +8746,7 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
                                 "count": len(created),
                                 "urls": [c["url"] for c in created]})
 
-    def _sitemap(self):
+    def _sitemap_entries(self):
         # Home/blog are rebuilt/newsy every day; a rolling lastmod signals GSC
         # and Bing that the sitemap changed so the "could not fetch" state from
         # previous failed crawls is re-attempted on the next crawl pass.
@@ -8782,7 +8839,10 @@ border:1px solid var(--border);border-radius:999px;padding:5px 11px;margin:3px 4
         # branch above can list a URL that serves noindex — which is how 437
         # nested pages shipped in the sitemap while rendering `noindex,nofollow`.
         entries = [(p, lm) for p, lm in entries if _noindex_reason(p) is None]
-        return seo.render_sitemap(entries)
+        return entries
+
+    def _sitemap(self):
+        return seo.render_sitemap(self._sitemap_entries())
 
     def _rss(self):
         """RSS 2.0 feed of every published niche (Pinterest native RSS auto-
@@ -9473,7 +9533,8 @@ document.addEventListener("click", function (e) {{
                         res = seo.render_vs(a_lbl, b_lbl,
                                             vs_m.group(1), vs_m.group(2),
                                             niche["keyword"], parent_slug,
-                                            niche.get("products") or [])
+                                            niche.get("products") or [],
+                                            topic_slug=term_slug)
                     else:
                         res = None
                 if res is None:
@@ -9653,14 +9714,24 @@ document.addEventListener("click", function (e) {{
 
     # ------------------------------------------------------------------ marketing tools
     def _all_urls(self, extra=None):
-        """Absolute site URLs that should be indexed (sitemap set + extras)."""
-        urls = seo.indexable_urls(self._all_niches(),
-                                  saved_topics=_all_topic_pairs())
+        """Absolute site URLs that should be indexed (sitemap set + extras).
+
+        IndexNow and the console's URL count reuse `_sitemap_entries` rather
+        than `seo.indexable_urls`, so they can never advertise a URL the
+        chokepoint renders noindex. Extras are still accepted for explicit
+        admin submits, but internal ones get the same predicate.
+        """
+        base = seo.BASE_URL.rstrip("/")
+        urls = [base + p for p, _lm in self._sitemap_entries()]
         for u in (extra or []):
             if str(u).startswith("http"):
-                urls.append(str(u))
+                full = str(u)
             else:
-                urls.append(seo.BASE_URL.rstrip("/") + str(u))
+                full = base + str(u)
+            p = urllib.parse.urlsplit(full).path or "/"
+            if full.startswith(base) and _noindex_reason(p) is not None:
+                continue
+            urls.append(full)
         return urls
 
     def _indexnow(self, q):
@@ -9771,10 +9842,11 @@ document.addEventListener("click", function (e) {{
     def _niche_public(self, n, slug):
         prods = []
         for i, p in enumerate(n.get("products") or []):
+            stars, reviews = amazon.licensed_rating(p)
             prods.append({"rank": i + 1, "asin": p.get("asin") or "",
                           "title": p.get("title") or "",
-                          "price": p.get("price"), "stars": p.get("stars"),
-                          "reviews": p.get("reviews"),
+                          "price": p.get("price"), "stars": stars,
+                          "reviews": reviews,
                           "currency": p.get("currency") or "",
                           "url": p.get("url") or ""})
         topics = self._topics_for(slug)
@@ -18579,9 +18651,14 @@ border-bottom:1px solid var(--border);font-size:13px}}.ct{{text-align:right}}
                                     "converted": seg_total,
                                     "limit": cap})
         sent = errors = 0
+        freq_blocked = _freq_capped_sids([r[0] for r in target])
+        freq_capped = 0
         for sid, idx, mail, to, to_name, kw, asin, subv, is_converted, items in target:
             if sent + errors >= mailer.MAX_EMAILS_PER_RUN:
                 break
+            if sid in freq_blocked:
+                freq_capped += 1
+                continue
             # tracked affiliate link + open pixel so email actions are attributed
             link_url = mailer.tracked_url(kw, asin, sid, idx) if asin else ""
             pixel_url = mailer.open_pixel_url(kw, asin, sid, idx)
@@ -18628,7 +18705,9 @@ border-bottom:1px solid var(--border);font-size:13px}}.ct{{text-align:right}}
                 except Exception:
                     pass
         return self._send(200, {"ok": True, "sent": sent, "errors": errors,
-                                "ready": eff_limit, "skipped": len(ready) - eff_limit,
+                                "ready": eff_limit,
+                                "skipped": len(ready) - eff_limit + freq_capped,
+                                "freq_capped": freq_capped,
                                 "keyword": niche_kw or None,
                                 "converted": seg_total,
                                 "limit": cap})
@@ -19029,6 +19108,7 @@ border-bottom:1px solid var(--border);font-size:13px}}.ct{{text-align:right}}
                 _wd_pruned_save(pruned)
         niches = [n for n in niches if n.lower() not in pruned]
         sent = already = errors = 0
+        niche_sent, niche_errors = {}, {}
         due = 0
         for niche in niches:
             nw = [w for w in winners if w["keyword"] == niche]
@@ -19092,16 +19172,26 @@ border-bottom:1px solid var(--border);font-size:13px}}.ct{{text-align:right}}
                 if ok:
                     self._log_email_send("weeklydigest:" + week, sub["id"], niche, "")
                     sent += 1
+                    niche_sent[niche] = niche_sent.get(niche, 0) + 1
                 else:
                     errors += 1
+                    niche_errors[niche] = niche_errors.get(niche, 0) + 1
             if pinned and not dry:
                 _wd_money_pins_save(niche, pins)
         for niche in niches:
-            if weeklydigest.weekly_gate(niche, last_week=gate.get(niche),
-                                        week=week)["due"] or force:
-                _wd_gate_save(niche, week)
+            if not (weeklydigest.weekly_gate(niche, last_week=gate.get(niche),
+                                             week=week)["due"] or force):
+                continue
+            if dry:
+                continue
+            if niche_errors.get(niche) and not niche_sent.get(niche):
+                # Every send for this niche failed. Leave the gate open so the
+                # next tick retries rather than silently skipping the week.
+                continue
+            _wd_gate_save(niche, week)
         _set_setting(_WEEKLYDIGEST_STATE_KEY, json.dumps({
-            "status": "sent" if sent or already else "idle", "sent": sent,
+            "status": ("sent" if sent or already else
+                       ("error" if errors else "idle")), "sent": sent,
             "already_sent": already, "errors": errors, "week": week,
             "niches": niches, "winners": len(winners), "deals": len(deals),
             "referrers": len(referrers), "prune": [p["keyword"] for p in prune],
@@ -21983,20 +22073,27 @@ def _autosend_tick():
         tg_sent = int(tgres.get("sent") or 0)
     except Exception:
         tg_sent = 0
-    _set_setting(_AUTOSEND_LAST_KEY, marker)
+    # A sequence can report ok=True with sent=0 and errors>0 when every SMTP
+    # hand-off failed. That is not a completed slot: do not burn the day, and
+    # report it as a failure so the heartbeat and the console show the truth.
+    delivered = ok and not (errors and not sent)
+    if delivered:
+        _set_setting(_AUTOSEND_LAST_KEY, marker)
     _set_setting(AUTOSEND_STATE_KEY, json.dumps({
-        "status": "sent" if ok else "fail", "sent": sent, "errors": errors,
+        "status": "sent" if delivered else "fail", "sent": sent,
+        "errors": errors,
         "hours": cfg["hours"], "limit": cfg["limit"], "last_run": marker,
         "price_alerts": alerts, "tg_sent": tg_sent, "drop_mode": send_mode}))
-    return "sent" if ok else "fail"
+    return "sent" if delivered else "fail"
 
 
 def _autosend_loop():
     while True:
         try:
             res = _autosend_tick()
-            _beat("autosend", ok=not str(res).startswith("error"),
-                  err=str(res) if str(res).startswith("error") else "")
+            status = str(res)
+            ok = status in ("sent", "done", "idle")
+            _beat("autosend", ok=ok, err="" if ok else status)
         except Exception as exc:
             _beat("autosend", False, str(exc))
         time.sleep(1800)  # check twice hourly so transient misses still catch the slot

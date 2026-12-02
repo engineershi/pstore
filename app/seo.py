@@ -1192,7 +1192,7 @@ def render_priceband(amount, parent_keyword, parent_slug, items,
 
 
 def render_vs(title_a, title_b, a_asin, b_asin, parent_keyword, parent_slug,
-              items, currency=None):
+              items, currency=None, topic_slug=None):
     """/n/<parent>/<a>-vs-<b> — a head-to-head between the two ranked picks.
     Both candidates are compared outright (what to choose, and when not to),
     so "<a> or <b>" searches land on a page that actually answers the split.
@@ -1205,8 +1205,12 @@ def render_vs(title_a, title_b, a_asin, b_asin, parent_keyword, parent_slug,
     cand = [by_asin[a_asin], by_asin[b_asin]] \
         if a_asin in by_asin and b_asin in by_asin else []
     term_label = "%s vs %s" % (title_a or a_asin, title_b or b_asin)
-    canonical = "/n/%s/%s-vs-%s" % (parent_slug, _slugify(title_a or a_asin),
-                                    _slugify(title_b or b_asin))
+    if topic_slug:
+        canonical = "/n/%s/%s" % (parent_slug, topic_slug)
+    else:
+        canonical = "/n/%s/%s-vs-%s" % (parent_slug,
+                                        _slugify(title_a or a_asin),
+                                        _slugify(title_b or b_asin))
     title = "%s vs %s — which %s wins" % (title_a or a_asin,
                                           title_b or b_asin, parent_keyword)
     desc = (f"{title_a} or {title_b} for {parent_keyword}? Head-to-head verdict "

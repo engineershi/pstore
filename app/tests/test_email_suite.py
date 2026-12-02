@@ -433,6 +433,39 @@ class TestEmailSuite(unittest.TestCase):
         finally:
             mailer.SMTP_HOST, mailer.SMTP_USER, mailer.SMTP_PASSWORD = saved
 
+    def test_sequence_send_respects_frequency_cap(self):
+        saved = (mailer.SMTP_HOST, mailer.SMTP_USER, mailer.SMTP_PASSWORD)
+        mailer.SMTP_HOST = "smtp.test.local"
+        mailer.SMTP_USER = "u@example.com"
+        mailer.SMTP_PASSWORD = "pw"
+        saved_freq = (server._get_setting("email.freq.max_per_day", ""),
+                      server._get_setting("email.freq.min_gap_hours", ""))
+        self._subscribe("freq@example.com")
+        try:
+            self._wait_welcome("freq@example.com")
+            sub = self._sub("freq@example.com")
+            with server._lock:
+                conn = server._db()
+                conn.execute(
+                    "INSERT INTO email_sends (campaign, subscriber_id, keyword, asin) "
+                    "VALUES (?,?,?,?)", ("test:freq", sub["id"], sub["keyword"], ""))
+                conn.commit()
+                conn.close()
+            server._set_setting("email.freq.max_per_day", "1")
+            server._set_setting("email.freq.min_gap_hours", "0")
+            st, _, _, data = self._raw(
+                "/api/sequence/send", "POST", body="{}", cookie=self.cookie)
+            out = json.loads(data)
+            self.assertEqual(st, 200)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["sent"], 0, out)
+            self.assertGreaterEqual(out["freq_capped"], 1, out)
+            self.assertEqual(self._sub("freq@example.com")["sent_index"], 1)
+        finally:
+            server._set_setting("email.freq.max_per_day", saved_freq[0])
+            server._set_setting("email.freq.min_gap_hours", saved_freq[1])
+            mailer.SMTP_HOST, mailer.SMTP_USER, mailer.SMTP_PASSWORD = saved
+
     # ----------------------------------------------- generic home 'picks' fallback
 
     def test_home_picks_keyword_falls_back_to_curated_products(self):

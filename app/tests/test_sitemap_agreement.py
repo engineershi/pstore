@@ -223,6 +223,22 @@ class SitemapAgreementTest(unittest.TestCase):
         self.assertEqual(server._noindex_reason("/n/%s/under-25" % PARENT), None)
         self.assertIsNone(server._noindex_reason("/n/%s" % PARENT))
 
+    def test_indexnow_urls_match_the_sitemap_and_exclude_noindex(self):
+        """IndexNow must submit the exact same set as sitemap.xml.
+
+        `_all_urls` used to call `seo.indexable_urls`, which blindly added every
+        `/lp/` page and every saved topic. That advertised noindex URLs (511
+        landing pages, thin topics, empty vs/band pages) to Bing/Yandex while
+        the sitemap correctly withheld them.
+        """
+        base = server.seo.BASE_URL.rstrip("/")
+        urls = server.Handler._all_urls(server.Handler.__new__(server.Handler))
+        paths = [u[len(base):] if u.startswith(base) else u for u in urls]
+        self.assertEqual(sorted(set(paths)), sorted(set(self._sitemap_paths())))
+        self.assertNotIn("/lp/%s" % PARENT, paths)
+        self.assertNotIn("/n/%s/%s" % (PARENT, THIN), paths)
+        self.assertNotIn("/n/%s/%s" % (PARENT, HALF), paths)
+
     def test_landing_pages_are_reported_when_the_policy_is_off(self):
         self.assertEqual(server._noindex_reason("/lp/keto-snacks"),
                          "landing-page")

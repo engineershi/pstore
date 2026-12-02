@@ -182,6 +182,15 @@ class ThinTopicTest(unittest.TestCase):
             server._thin_topic_parent("/n/best-lawn-mower/best-lawn-mower-battery"),
             "/n/best-lawn-mower")
 
+    def test_query_string_does_not_escape_a_thin_topic(self):
+        # social.topic_post_kits links topics with ?utm_source=...; self.path
+        # includes that query, and the old bare-path comparison let the relabel
+        # render indexable and self-canonical.
+        self._prime(["/n/best-lawn-mower/best-lawn-mower-battery"])
+        p = "/n/best-lawn-mower/best-lawn-mower-battery?utm_source=twitter"
+        self.assertTrue(server._path_is_thin_topic(p))
+        self.assertEqual(server._thin_topic_parent(p), "/n/best-lawn-mower")
+
     # ---- the response-level behaviour -------------------------------------
     def _page(self, path):
         return ("<html><head>"

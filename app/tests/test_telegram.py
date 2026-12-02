@@ -354,6 +354,11 @@ class TestTelegramServer(unittest.TestCase):
         self.assertEqual(
             len([c for c in self._sink.calls if c[0].endswith("/sendMessage")]),
             0)
+        # The feed can message every subscriber, so it must never be a public
+        # side-effect endpoint. Anonymous callers get 401 before any work.
+        st_anon, _, _ = self._raw("/api/telegram/feed", method="POST",
+                                  body=b'{"dry_run":true}')
+        self.assertEqual(st_anon, 401)
         # API smoke: the route answers JSON ok (router + _body cache path) and
         # short-circuits when the bot token is unset (no price re-scrape)
         server._set_setting("telegram.token", "")

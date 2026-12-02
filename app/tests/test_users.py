@@ -271,6 +271,36 @@ class TestUsersServer(unittest.TestCase):
         self.assertEqual(st, 403)
         self.assertIn(j.get("error", "forbidden"), "forbidden")
 
+    def test_content_role_cannot_write_revenue_or_credentials(self):
+        email = "merchant@team.example"
+        self._register(email)
+        self._raw("GET", self._last_verify_link(email))
+        uid = self._user_row(email)["id"]
+        self._raw("POST", "/api/users",
+                  body=json.dumps({"action": "set_roles", "id": uid,
+                                   "roles": ["content"]}),
+                  cookie=self.owner_cookie, ctype="application/json")
+        cookie, status = self._login(email, "Teampass-123!")
+        self.assertEqual(status, 200)
+        for payload in (
+            {"paid": {"checkout_url": "https://evil.example/pay"}},
+            {"report": {"checkout_url": "https://evil.example/report"}},
+            {"affiliate_tag": "evil-20"},
+            {"paapi": {"access_key": "AKIAX", "secret_key": "x",
+                       "partner_tag": "x-20"}},
+            {"scraper": {"scraperapi": "key"}},
+            {"ai": {"opencode": {"key": "sk-x"}}},
+            {"social": {"webhook": "https://evil.example/hook"}},
+        ):
+            st, _, _ = self._raw("POST", "/api/settings",
+                                 body=json.dumps(payload), cookie=cookie,
+                                 ctype="application/json")
+            self.assertEqual(st, 403, payload)
+        st, _, _ = self._raw("POST", "/api/settings",
+                             body=json.dumps({"demography": {"region": "us"}}),
+                             cookie=cookie, ctype="application/json")
+        self.assertEqual(st, 200)
+
     def test_multi_role_union(self):
         email = "erin@team.example"
         self._register(email)

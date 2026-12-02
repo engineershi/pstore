@@ -232,6 +232,33 @@ class TestWeeklyDigestServer(unittest.TestCase):
         finally:
             mailer.send = saved_send
 
+    def test_weeklydigest_failed_sends_do_not_burn_the_week(self):
+        self._seed(n_subs=1)
+        saved_send = mailer.send
+        mailer.send = lambda *a, **k: False
+        try:
+            st, _, body = self._raw("/api/weeklydigest/run", method="POST",
+                                    body=b'{"force":true}', cookie=self.cookie)
+        finally:
+            mailer.send = saved_send
+        self.assertEqual(st, 200)
+        data = json.loads(body)
+        self.assertEqual(data["sent"], 0, data)
+        self.assertGreaterEqual(data["errors"], 1, data)
+        self.assertNotIn("keto snacks", server._wd_gate_state())
+        state = json.loads(server._get_setting(server._WEEKLYDIGEST_STATE_KEY) or "{}")
+        self.assertEqual(state.get("status"), "error")
+
+    def test_weeklydigest_dry_run_does_not_burn_the_week(self):
+        self._seed(n_subs=1)
+        st, _, body = self._raw("/api/weeklydigest/run", method="POST",
+                                body=b'{"force":true,"dry":true}',
+                                cookie=self.cookie)
+        self.assertEqual(st, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"], data)
+        self.assertNotIn("keto snacks", server._wd_gate_state())
+
     def test_weeklydigest_tick_disabled(self):
         cfg = server._weeklydigest_cfg()
         self._seed(n_subs=1)
