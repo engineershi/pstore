@@ -1,5 +1,10 @@
 # Fiverr gig — Amazon Affiliate Niche Validation Report ($49)
 
+> **Superseded by the ready-to-upload kit in `ops/fiverr/`** (3 gallery images,
+> a domain-free sample PDF, and a URL-free `listing.md`). Use that kit to publish.
+> This file is kept as the strategy brief; do not paste its description — it
+> contains a sample URL that Fiverr can flag.
+
 Copy-paste asset for the owner. This gig sells the **same deliverable as
 https://trypstore.com/report** to the operator audience (Amazon Associates /
 affiliate publishers). It is deliberately distinct from the existing $30
