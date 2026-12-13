@@ -108,6 +108,42 @@ def configured():
     return bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD)
 
 
+# Reserved / non-routable domains that can never receive mail (RFC 2606/6761).
+# Mailing them only produces a hard bounce that lands back in the sender's inbox
+# and dents domain reputation, so the transport refuses them up front and the
+# boot sweep suppresses any already stored. Keep this list in mailer so capture,
+# send and ingest all share one definition.
+_RESERVED_DOMAINS = frozenset((
+    "example.com", "example.net", "example.org", "example.edu",
+    "localhost", "localhost.localdomain", "localdomain",
+))
+_RESERVED_TLDS = (".test", ".example", ".invalid", ".localhost", ".local")
+
+
+def deliverable(email):
+    """False for an address we must never attempt to send to: syntactically
+    unusable, or on a reserved/non-routable domain (example.com, *.test,
+    *.invalid, localhost, ...). Real-but-dead mailboxes can only be learned from
+    a bounce; this catches the addresses that are knowably undeliverable."""
+    addr = email or ""
+    if "<" in addr and ">" in addr:
+        addr = parseaddr(addr)[1]
+    addr = str(addr).strip().lower()
+    if addr.count("@") != 1:
+        return False
+    local, domain = addr.rsplit("@", 1)
+    domain = domain.strip().strip(".")
+    if not local or not domain or "." not in domain:
+        return False
+    for d in _RESERVED_DOMAINS:
+        if domain == d or domain.endswith("." + d):
+            return False
+    for t in _RESERVED_TLDS:
+        if domain == t[1:] or domain.endswith(t):
+            return False
+    return True
+
+
 # Per-request site origin (set by the server from the Host header) so email
 # links stay absolute on deployments that never set PSTORE_URL. Pure env-based
 # (PSTORE_URL always wins) and thread-local, so tests and non-HTTP callers keep
@@ -436,6 +472,10 @@ def _build_message(subject, body, to, from_addr, attachments=None, pixel_url="",
 
 def _smtp_send(subject, body, to, from_addr=None, attachments=None, pixel_url="",
                html="", reply_to="", in_reply_to=""):
+    if not deliverable(to):
+        # Known-undeliverable address (reserved domain / malformed). Never open
+        # the socket: a send here can only ever come back as a hard bounce.
+        return False
     from_addr = from_addr or SMTP_FROM
     msg = _build_message(subject, body, to, from_addr, attachments, pixel_url, html,
                          reply_to, in_reply_to)

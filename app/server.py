@@ -5428,7 +5428,29 @@ def _ensure_db_schema(conn):
     conn.execute(linkauthority.SCHEMA)
     conn.execute(linkauthority.SCHEMA_INDEX)
     payments.init_db(conn)
+    _suppress_undeliverable_subscribers(conn)
     return conn
+
+
+def _suppress_undeliverable_subscribers(conn):
+    """Stop the sequence mailing addresses that can never receive: reserved
+    domains (example.com, *.test, localhost, ...) that only ever hard-bounce.
+    Reversible (unsubscribed=1 keeps the row and its consent history) and
+    idempotent. Real-but-dead mailboxes are handled by bounce ingestion; this
+    only touches what is provably undeliverable up front."""
+    try:
+        rows = conn.execute(
+            "SELECT id, email FROM subscribers WHERE unsubscribed=0").fetchall()
+        bad = [(r["id"], r["email"]) for r in rows
+               if not mailer.deliverable(r["email"])]
+        for sid, _email in bad:
+            conn.execute("UPDATE subscribers SET unsubscribed=1 WHERE id=?", (sid,))
+            conn.execute("INSERT INTO email_events (type, subscriber_id, email_index) "
+                         "VALUES ('undeliverable', ?, 0)", (sid,))
+        if bad:
+            conn.commit()
+    except Exception:
+        pass
 
 
 def _init():
@@ -22338,11 +22360,29 @@ _BOUNCE_FROM_RE = re.compile(r"mailer[-_ ]?daemon|postmaster", re.I)
 _BOUNCE_SUBJECT_RE = re.compile(
     r"undeliverable|delivery (status|failure) notification|delivery failed|"
     r"returned mail|failure notice|mail delivery (failed|subsystem)|"
-    r"(auto-?)?rejected|non[- ]delivery", re.I)
+    r"(auto-?)?rejected|non[- ]delivery|message blocked|address not found|"
+    r"wasn'?t delivered|couldn'?t be (found|delivered)|unable to receive", re.I)
 _BOUNCE_STATUS_RE = re.compile(
     r"\b5\.[0-9]\.[0-9]+\b|status[: ]+5\.[0-9]|permanent (failure|error)|"
     r"recipient address rejected|no such user|unknown (user|recipient|address)|"
-    r"invalid (user|recipient|address)|mailbox (is )?(unavailable|not found)", re.I)
+    r"invalid (user|recipient|address)|mailbox (is )?(unavailable|not found)|"
+    r"message (to \S+ )?has been blocked|couldn'?t be found|unable to receive mail|"
+    r"address not found|domain \S+ couldn'?t be found", re.I)
+# A *soft* bounce (4.x.x delay) is NOT a failure: Gmail keeps retrying for up to
+# ~20h and only sends a hard bounce if it ultimately can't deliver. We surface
+# these as "delay" but must never suppress the address on them.
+_SOFT_BOUNCE_RE = re.compile(
+    r"delivery incomplete|temporary (problem|failure|error|delay)|"
+    r"will retry|will keep trying|try again later|\b4\.[0-9]\.[0-9]+\b", re.I)
+# The failed recipient is what we must suppress. Gmail and most MTAs name it in
+# a few predictable shapes; Final-Recipient is the machine-readable DSN field.
+_FINAL_RECIPIENT_RE = re.compile(
+    r"final-recipient:\s*(?:rfc822;)?\s*([^\s;<>]+@[^\s;<>]+)", re.I)
+_BOUNCE_TO_RE = re.compile(
+    r"(?:wasn'?t delivered to|couldn'?t be delivered to|message to|delivery to|"
+    r"delivered to|delivering[^@\n]{0,40}?to|blocked[^@\n]{0,40}?to|returned to)"
+    r"\s*<?([^\s<>;,\"]+@[^\s<>;,\"]+)", re.I)
+_ANY_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
 
 def _detect_bounce(m):
@@ -22356,7 +22396,45 @@ def _detect_bounce(m):
     if _BOUNCE_SUBJECT_RE.search(subj):
         return True
     text = "%s %s" % ((m.get("text") or ""), (m.get("html") or ""))
+    if _SOFT_BOUNCE_RE.search("%s %s" % (subj, text)) \
+            and not _BOUNCE_STATUS_RE.search(text):
+        return False  # temporary delay, not a permanent failure
     return bool(_BOUNCE_STATUS_RE.search(text))
+
+
+def _detect_soft_bounce(m):
+    """True for a temporary (4.x.x) delivery delay: reported in the inbox, but
+    deliberately never suppressed — the MTA is still retrying."""
+    frm = (m.get("from_addr") or "").strip().lower()
+    if not _BOUNCE_FROM_RE.search(frm):
+        return False
+    if _detect_bounce(m):
+        return False
+    text = "%s %s %s" % ((m.get("subject") or ""), (m.get("text") or ""),
+                         (m.get("html") or ""))
+    return bool(_SOFT_BOUNCE_RE.search(text))
+
+
+def _bounce_failed_recipient(m):
+    """The address that actually failed, pulled out of a bounce report. Used to
+    suppress it even when the report is not threaded back to a subscriber (the
+    common case: the DSN comes from the mailer-daemon, so there is no tagged
+    Reply-To to decode). Returns a lowercased address or ''."""
+    text = "%s %s %s" % ((m.get("subject") or ""), (m.get("text") or ""),
+                         (m.get("html") or ""))
+    for rx in (_FINAL_RECIPIENT_RE, _BOUNCE_TO_RE):
+        hit = rx.search(text)
+        if hit:
+            addr = hit.group(1).strip().strip("<>.,;:").lower()
+            if "@" in addr:
+                return addr
+    # Last resort: the only address in a message that names exactly one. Skip
+    # our own sender so the mailer-daemon's own domain never gets suppressed.
+    found = [a.lower() for a in _ANY_EMAIL_RE.findall(text)]
+    me = (mailer.SMTP_FROM or mailer.SMTP_USER or "").strip().lower()
+    found = [a for a in found if a != me and not _BOUNCE_FROM_RE.search(a.split("@")[0])]
+    uniq = list(dict.fromkeys(found))
+    return uniq[0] if len(uniq) == 1 else ""
 
 
 def _ingest_inbound(messages, mailbox="inbox"):
@@ -22364,16 +22442,22 @@ def _ingest_inbound(messages, mailbox="inbox"):
     Message-ID, and link each to a subscriber: the tagged Reply-To wins (the
     address carries the subscriber id), else a from-address fallback match."""
     import hashlib as _hashlib
-    stored = dupes = linked = bounces = 0
+    stored = dupes = linked = bounces = delays = 0
     cap = min(len(messages or []), 100)
     for m in (messages or [])[:cap]:
         msg_id = (m.get("message_id") or "").strip()
         if not msg_id:
             msg_id = _hashlib.sha1(("%s|%s|%s" % (m.get("from_addr"), m.get("date"), m.get("subject"))
                                     ).encode("utf-8", "replace")).hexdigest()[:24]
+        is_bounce = _detect_bounce(m)
+        is_delay = (not is_bounce) and _detect_soft_bounce(m)
+        bounced_addr = _bounce_failed_recipient(m) if (is_bounce or is_delay) else ""
         sid = mailer.parse_thread_tag(m.get("to_header") or "")
         if not sid:
-            frm = (m.get("from_addr") or "").strip().lower()
+            # A customer reply is linked by its From; a bounce/delay must be
+            # linked by the address that actually failed (From is the daemon).
+            frm = (bounced_addr if (is_bounce or is_delay) else
+                   (m.get("from_addr") or "")).strip().lower()
             if frm:
                 try:
                     with _lock:
@@ -22403,7 +22487,8 @@ def _ingest_inbound(messages, mailbox="inbox"):
                 linked += 1
         else:
             dupes += 1
-        if sid and cur.rowcount and cur.rowcount > 0 and _detect_bounce(m):
+        fresh = bool(cur.rowcount and cur.rowcount > 0)
+        if fresh and is_bounce and sid:
             # Hard bounce: the address is bad or refusing us — stop mailing it
             # so the sender reputation doesn't spiral, and log the event.
             with _lock:
@@ -22416,8 +22501,18 @@ def _ingest_inbound(messages, mailbox="inbox"):
                 conn.commit()
                 conn.close()
             bounces += 1
+        elif fresh and is_delay:
+            # Temporary (4.x.x) delay: visible, linked for context, but the
+            # address stays subscribed — the MTA is still retrying.
+            with _lock:
+                conn = _db()
+                conn.execute("UPDATE mailbox_messages SET status='delay' WHERE message_id=?",
+                             (msg_id,))
+                conn.commit()
+                conn.close()
+            delays += 1
     return {"ok": True, "stored": stored, "dupes": dupes, "linked": linked,
-            "bounces": bounces,
+            "bounces": bounces, "delays": delays,
             "mailbox": mailbox}
 
 
